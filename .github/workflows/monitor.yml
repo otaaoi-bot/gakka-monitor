@@ -1,0 +1,63 @@
+name: gakka-monitor
+
+on:
+  schedule:
+    # 30分ごとに起動。実行中なら次の1回が待機し、終わり次第すぐ引き継ぐ(=ほぼ24時間連続)
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "once = 1周だけ確認 / dry-run = 予約せずに1周 / loop = 通常運転"
+        default: "once"
+        type: choice
+        options: [once, dry-run, loop]
+
+concurrency:
+  group: gakka-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run monitor
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NAME_KANA: ${{ secrets.NAME_KANA }}
+          BIRTHDAY: ${{ secrets.BIRTHDAY }}
+          PHONE: ${{ secrets.PHONE }}
+          GRAD_NO: ${{ secrets.GRAD_NO }}
+          AUTO_BOOK: ${{ vars.AUTO_BOOK || 'true' }}
+          PLACES: ${{ vars.PLACES || '270,280,250' }}
+          COURSES: ${{ vars.COURSES || '11,61' }}
+          MIN_LEAD_HOURS: ${{ vars.MIN_LEAD_HOURS || '12' }}
+          EARLIEST_DATE: ${{ vars.EARLIEST_DATE }}
+          LATEST_DATE: ${{ vars.LATEST_DATE }}
+          REQUEST_INTERVAL: ${{ vars.REQUEST_INTERVAL || '8' }}
+          MAX_RUNTIME_MIN: "340"
+        run: |
+          case "${{ inputs.mode }}" in
+            once)    python monitor.py --once ;;
+            dry-run) python monitor.py --once --dry-run ;;
+            *)       python monitor.py ;;
+          esac
+
+      - name: Save state
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          git add state/
+          git diff --cached --quiet || git commit -m "update monitor state"
+          git pull --rebase --autostash || true
+          git push || true
