@@ -14,5 +14,6 @@
     "202612/250/61": "監視開始前から公開済み"
   },
   "booked": false,
-  "notified_slots": {}
+  "notified_slots": {},
+  "blocked_since": "2026-12-07 21:33"
 }
