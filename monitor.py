@@ -40,7 +40,9 @@ def env(name: str, default: str = "") -> str:
 # ---- 設定 ---------------------------------------------------------------
 PLACES = [p for p in env("PLACES", "270,280,250").split(",") if p]
 COURSES = [c for c in env("COURSES", "11,61").split(",") if c]
-REQUEST_INTERVAL = float(env("REQUEST_INTERVAL", "8"))   # 1リクエストごとの間隔(秒)
+REQUEST_INTERVAL = float(env("REQUEST_INTERVAL", "30"))  # 1リクエストごとの間隔(秒)
+MAX_BACKOFF_SEC = float(env("MAX_BACKOFF_SEC", "1800"))  # 失敗時の待機の上限(秒)
+PROBE = ("270", "11")  # 未公開の月は、この1組だけで公開を確認する
 MAX_RUNTIME_MIN = float(env("MAX_RUNTIME_MIN", "340"))   # 1回の実行で回し続ける時間
 MIN_LEAD_HOURS = float(env("MIN_LEAD_HOURS", "12"))      # これより直前の枠は対象外
 EARLIEST_DATE = env("EARLIEST_DATE")                     # 例 20261210(空なら制限なし)
@@ -128,21 +130,27 @@ def http(method: str, url: str, payload: dict | None = None) -> dict:
     })
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
-            return json.loads(r.read().decode("utf-8"))
+            raw = r.read().decode("utf-8", "replace")
+            status = r.status
     except urllib.error.HTTPError as e:
-        try:
-            return json.loads(e.read().decode("utf-8"))
-        except Exception:
-            raise ApiError(f"HTTP {e.code}")
+        raw = e.read().decode("utf-8", "replace")
+        status = e.code
     except Exception as e:
-        raise ApiError(str(e))
+        raise ApiError(f"通信エラー {type(e).__name__}: {e}")
+    try:
+        j = json.loads(raw)
+    except Exception:
+        raise ApiError(f"HTTP {status} 非JSON: {raw[:150]!r}")
+    if status >= 400 and not (isinstance(j, dict) and "code" in j):
+        raise ApiError(f"HTTP {status}: {raw[:150]}")
+    return j
 
 
 def month_slots(ym: str, place: str, course: str) -> list[dict]:
     url = f"{API}/calgetres?date={ym}&coursecode={course}&placecode={place}&user=pub"
     j = http("GET", url)
-    if j.get("code") != "A0001":
-        raise ApiError(f"unexpected code {j.get('code')}")
+    if not isinstance(j, dict) or j.get("code") != "A0001":
+        raise ApiError(f"想定外の応答: {json.dumps(j, ensure_ascii=False)[:150]}")
     return j.get("body") or []
 
 
@@ -259,6 +267,24 @@ def handle_available(state: dict, slots: list[dict], place: str, course: str) ->
 
 
 # ---- メイン -------------------------------------------------------------
+def month_opened(state: dict, ym: str) -> bool:
+    return any(k.startswith(ym + "/") for k in state["opened_months"])
+
+
+def build_plan(state: dict, now: datetime) -> list[tuple[str, str, str]]:
+    """1周で問い合わせる (月, 試験場, 種別) の一覧。
+    公開済みの月は全組み合わせ、未公開の月は代表1組だけ確認してアクセス数を抑える。"""
+    plan = []
+    for ym in target_months(now):
+        if ym < f"{now.year}{now.month:02d}":
+            continue
+        if month_opened(state, ym):
+            plan += [(ym, p, c) for p in PLACES for c in COURSES]
+        else:
+            plan.append((ym, *PROBE))
+    return plan
+
+
 def main() -> int:
     state = load_state()
     state.setdefault("opened_months", {})
@@ -267,38 +293,60 @@ def main() -> int:
         log("予約済み、または自動予約でエラーが出たため監視を停止中です(state/state.json を確認)")
         return 0
 
-    log(f"監視開始 places={PLACES} courses={COURSES} auto_book={can_book()} dry_run={DRY_RUN}")
-    started = time.time()
+    log(f"監視開始 places={PLACES} courses={COURSES} auto_book={can_book()} "
+        f"dry_run={DRY_RUN} interval={REQUEST_INTERVAL}s")
+    deadline = time.time() + MAX_RUNTIME_MIN * 60
     fail_streak = 0
-    alerted_block = False
 
-    while True:
+    def nap(sec: float) -> bool:
+        """deadline を超えない範囲で待つ。時間切れなら False。"""
+        left = deadline - time.time()
+        if left <= 0:
+            return False
+        time.sleep(min(sec, left))
+        return time.time() < deadline
+
+    running = True
+    while running:
         now = datetime.now(JST)
-        for ym in target_months(now):
-            for place in PLACES:
-                for course in COURSES:
-                    try:
-                        body = month_slots(ym, place, course)
-                        fail_streak = 0
-                        alerted_block = False
-                    except ApiError as e:
-                        fail_streak += 1
-                        log(f"取得失敗 {ym}/{place}/{course}: {e} (連続{fail_streak}回)")
-                        if fail_streak >= 30 and not alerted_block:
-                            notify("監視が止まっている可能性があります",
-                                   "空き状況の取得が30回連続で失敗しています。アクセス制限の可能性があります。",
-                                   priority=3, tags=["warning"])
-                            alerted_block = True
-                        time.sleep(min(300, 30 * fail_streak))
-                        continue
-                    if body:
-                        record_release(state, ym, place, course, len(body))
-                    avail = [s for s in body if usable(s, now)]
-                    log(f"{ym} {PLACE_NAMES.get(place)} {COURSE_NAMES.get(course)}: 枠{len(body)} 空き{len(avail)}")
-                    if avail and handle_available(state, avail, place, course):
-                        return 0
-                    time.sleep(REQUEST_INTERVAL)
-        if ONCE or (time.time() - started) / 60 > MAX_RUNTIME_MIN:
+        plan = build_plan(state, now)
+        log(f"巡回開始: {len(plan)}件")
+        for ym, place, course in plan:
+            try:
+                body = month_slots(ym, place, course)
+            except ApiError as e:
+                fail_streak += 1
+                log(f"取得失敗 {ym}/{place}/{course}: {e} (連続{fail_streak}回)")
+                if fail_streak == 5 and not state.get("blocked_since"):
+                    state["blocked_since"] = now.strftime("%Y-%m-%d %H:%M")
+                    save_state(state)
+                    notify("監視が一時停止しています",
+                           f"空き状況の取得が続けて失敗しています({e})。"
+                           "間隔を空けて自動で再試行し、復旧したら知らせます。",
+                           priority=3, tags=["warning"])
+                backoff = 5 if ONCE else min(MAX_BACKOFF_SEC, 60 * 2 ** min(fail_streak - 1, 6))
+                if not nap(backoff):
+                    running = False
+                    break
+                continue
+            if fail_streak or state.get("blocked_since"):
+                if state.get("blocked_since"):
+                    notify("監視が復旧しました",
+                           f"{state['blocked_since']} から続いていた取得失敗が直りました。",
+                           priority=3, tags=["white_check_mark"])
+                    state.pop("blocked_since", None)
+                    save_state(state)
+                fail_streak = 0
+            if body:
+                record_release(state, ym, place, course, len(body))
+            avail = [s for s in body if usable(s, now)]
+            log(f"{ym} {PLACE_NAMES.get(place)} {COURSE_NAMES.get(course)}: 枠{len(body)} 空き{len(avail)}")
+            if avail and handle_available(state, avail, place, course):
+                return 0
+            if not nap(REQUEST_INTERVAL):
+                running = False
+                break
+        if ONCE:
             break
     # 古い通知履歴を掃除
     cutoff = time.time() - 86400
