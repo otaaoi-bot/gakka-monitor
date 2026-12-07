@@ -24,9 +24,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -43,7 +43,7 @@ jobs:
           MIN_LEAD_HOURS: ${{ vars.MIN_LEAD_HOURS || '12' }}
           EARLIEST_DATE: ${{ vars.EARLIEST_DATE }}
           LATEST_DATE: ${{ vars.LATEST_DATE }}
-          REQUEST_INTERVAL: ${{ vars.REQUEST_INTERVAL || '8' }}
+          REQUEST_INTERVAL: ${{ vars.REQUEST_INTERVAL || '30' }}
           MAX_RUNTIME_MIN: "340"
         run: |
           case "${{ inputs.mode }}" in
